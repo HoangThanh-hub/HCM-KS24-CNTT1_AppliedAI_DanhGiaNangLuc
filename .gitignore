@@ -1,0 +1,14 @@
+build/
+.gradle/
+!gradle/wrapper/gradle-wrapper.jar
+.idea/
+*.iml
+.vscode/
+*.log
+*.mv.db
+*.trace.db
+.DS_Store
+# Khoá API, biến môi trường cục bộ: KHÔNG commit
+.env
+.env.*
+!.env.example

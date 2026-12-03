@@ -1,0 +1,45 @@
+plugins {
+    id 'java'
+    id 'org.springframework.boot' version '3.3.5'
+    id 'io.spring.dependency-management' version '1.1.6'
+}
+
+group = 'vn.rikkei'
+version = '0.0.1-SNAPSHOT'
+
+java {
+    // Biên dịch ra Java 17; máy cài JDK 17 trở lên đều chạy được.
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+}
+
+repositories {
+    mavenCentral()
+}
+
+// Được thêm thư viện nếu cần (ghi lý do trong bai_lam.md); không xoá thư viện có sẵn.
+dependencies {
+    implementation 'org.springframework.boot:spring-boot-starter-web'
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    implementation 'org.springframework.boot:spring-boot-starter-validation'
+    runtimeOnly 'com.h2database:h2'
+    testImplementation 'org.springframework.boot:spring-boot-starter-test'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    systemProperty 'file.encoding', 'UTF-8'
+}
+
+// Một tệp jar chạy được duy nhất: build/libs/helpdesk.jar
+tasks.named('bootJar') {
+    archiveFileName = 'helpdesk.jar'
+}
+tasks.named('jar') {
+    enabled = false
+}
