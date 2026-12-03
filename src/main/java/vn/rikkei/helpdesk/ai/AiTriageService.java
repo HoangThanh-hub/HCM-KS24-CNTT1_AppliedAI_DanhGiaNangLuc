@@ -9,7 +9,12 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZonedDateTime;
+import java.time.format.DateTimeFormatter;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
@@ -39,6 +44,8 @@ public class AiTriageService {
 
     private static final Set<String> CATEGORIES = Set.of("ACCOUNT", "BILLING", "TECHNICAL", "SHIPPING");
     private static final Set<String> PRIORITIES = Set.of("LOW", "MEDIUM", "HIGH", "URGENT");
+    private static final long CACHE_TTL_NANOS = Duration.ofMinutes(10).toNanos();
+    private static final int MAX_CACHE_ENTRIES = 256;
 
     private final ArticleRepository articleRepository;
     private final ObjectMapper objectMapper;
@@ -47,6 +54,7 @@ public class AiTriageService {
     private final String apiKey;
     private final String model;
     private final int timeoutSeconds;
+    private final Map<CacheKey, CacheEntry> cache = new LinkedHashMap<>(16, 0.75f, true);
 
     public AiTriageService(ArticleRepository articleRepository, ObjectMapper objectMapper,
                            @Value("${llm.base-url}") String baseUrl,
@@ -66,6 +74,12 @@ public class AiTriageService {
 
     @Transactional(readOnly = true)
     public TriageResponse triage(TriageRequest request) {
+        CacheKey cacheKey = new CacheKey(normalizeForCache(request.subject()), normalizeForCache(request.body()));
+        TriageResponse cached = getCachedResponse(cacheKey);
+        if (cached != null) {
+            return cached;
+        }
+
         List<Article> articles = articleRepository.findAllByOrderByIdAsc();
         String userMessage = createUserMessage(request, articles);
 
@@ -82,7 +96,35 @@ public class AiTriageService {
             throw new BusinessException(HttpStatus.BAD_GATEWAY, "AI_BAD_OUTPUT",
                     "Mô hình AI trả về dữ liệu không hợp lệ");
         }
-        return toResponse(output, articles);
+        TriageResponse result = toResponse(output, articles);
+        putCachedResponse(cacheKey, result);
+        return result;
+    }
+
+    private TriageResponse getCachedResponse(CacheKey key) {
+        synchronized (cache) {
+            CacheEntry entry = cache.get(key);
+            if (entry == null) {
+                return null;
+            }
+            if (System.nanoTime() - entry.cachedAtNanos() < CACHE_TTL_NANOS) {
+                return entry.response();
+            }
+            cache.remove(key);
+            return null;
+        }
+    }
+
+    private void putCachedResponse(CacheKey key, TriageResponse response) {
+        long now = System.nanoTime();
+        synchronized (cache) {
+            cache.entrySet().removeIf(entry -> now - entry.getValue().cachedAtNanos() >= CACHE_TTL_NANOS);
+            cache.put(key, new CacheEntry(now, response));
+            if (cache.size() > MAX_CACHE_ENTRIES) {
+                CacheKey eldest = cache.keySet().iterator().next();
+                cache.remove(eldest);
+            }
+        }
     }
 
     private String createUserMessage(TriageRequest request, List<Article> articles) {
@@ -138,7 +180,7 @@ public class AiTriageService {
         }
 
         try {
-            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            HttpResponse<String> response = sendWithRateLimitRetry(httpRequest);
             if (response.statusCode() < 200 || response.statusCode() >= 300) {
                 throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE",
                         "Dịch vụ AI tạm thời không khả dụng");
@@ -166,6 +208,44 @@ public class AiTriageService {
         } catch (ModelOutputException ex) {
             throw ex;
         }
+    }
+
+    private HttpResponse<String> sendWithRateLimitRetry(HttpRequest request)
+            throws IOException, InterruptedException {
+        HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+        if (response.statusCode() != 429) {
+            return response;
+        }
+        Duration delay = retryAfterDelay(response.headers().firstValue("Retry-After").orElse(null));
+        if (!delay.isZero()) {
+            Thread.sleep(delay.toMillis());
+        }
+        return httpClient.send(request, HttpResponse.BodyHandlers.ofString());
+    }
+
+    static Duration retryAfterDelay(String retryAfter) {
+        if (retryAfter == null || retryAfter.isBlank()) {
+            return Duration.ofSeconds(1);
+        }
+        try {
+            long seconds = Long.parseLong(retryAfter.trim());
+            return Duration.ofSeconds(Math.max(0, Math.min(3, seconds)));
+        } catch (NumberFormatException ignored) {
+            try {
+                Instant retryAt = ZonedDateTime.parse(retryAfter, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();
+                Duration remaining = Duration.between(Instant.now(), retryAt);
+                if (remaining.isNegative()) {
+                    return Duration.ZERO;
+                }
+                return remaining.compareTo(Duration.ofSeconds(3)) > 0 ? Duration.ofSeconds(3) : remaining;
+            } catch (DateTimeParseException ex) {
+                return Duration.ofSeconds(1);
+            }
+        }
+    }
+
+    private String normalizeForCache(String value) {
+        return value.strip().toLowerCase(Locale.ROOT);
     }
 
     private JsonNode parseModelContent(String content) {
@@ -255,6 +335,12 @@ public class AiTriageService {
         }
         String normalized = value.asText().trim().toUpperCase(Locale.ROOT);
         return allowedValues.contains(normalized) ? normalized : null;
+    }
+
+    private record CacheKey(String subject, String body) {
+    }
+
+    private record CacheEntry(long cachedAtNanos, TriageResponse response) {
     }
 
     private static final class ModelOutputException extends RuntimeException {

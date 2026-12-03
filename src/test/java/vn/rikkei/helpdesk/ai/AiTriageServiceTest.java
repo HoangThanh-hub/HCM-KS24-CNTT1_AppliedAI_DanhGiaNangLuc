@@ -5,6 +5,8 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.times;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import com.fasterxml.jackson.databind.JsonNode;
@@ -16,6 +18,7 @@ import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,7 +40,9 @@ class AiTriageServiceTest {
     private final AtomicReference<String> responseBody = new AtomicReference<>();
     private final AtomicReference<String> requestBody = new AtomicReference<>();
     private final AtomicReference<String> authorization = new AtomicReference<>();
+    private final ConcurrentLinkedQueue<FakeResponse> responseQueue = new ConcurrentLinkedQueue<>();
     private HttpServer server;
+    private ArticleRepository articleRepository;
     private AiTriageService service;
 
     @BeforeEach
@@ -47,7 +52,7 @@ class AiTriageServiceTest {
         server.createContext("/v1/chat/completions", this::handleRequest);
         server.start();
 
-        ArticleRepository articleRepository = org.mockito.Mockito.mock(ArticleRepository.class);
+        articleRepository = org.mockito.Mockito.mock(ArticleRepository.class);
         when(articleRepository.findAllByOrderByIdAsc()).thenReturn(List.of(
                 article(1L, "Đổi mật khẩu", "ACCOUNT"),
                 article(2L, "Theo dõi đơn", "SHIPPING"),
@@ -139,9 +144,9 @@ class AiTriageServiceTest {
     @Test
     void mapsProviderTimeoutTo503WithoutLeavingRequestHanging() {
         responseDelayMillis.set(2500);
-        ArticleRepository articleRepository = org.mockito.Mockito.mock(ArticleRepository.class);
-        when(articleRepository.findAllByOrderByIdAsc()).thenReturn(List.of());
-        AiTriageService shortTimeoutService = new AiTriageService(articleRepository, objectMapper,
+        ArticleRepository emptyArticleRepository = org.mockito.Mockito.mock(ArticleRepository.class);
+        when(emptyArticleRepository.findAllByOrderByIdAsc()).thenReturn(List.of());
+        AiTriageService shortTimeoutService = new AiTriageService(emptyArticleRepository, objectMapper,
                 "http://127.0.0.1:" + server.getAddress().getPort() + "/v1",
                 "test-api-key", "fake-model", 1);
         long startedAt = System.nanoTime();
@@ -153,6 +158,49 @@ class AiTriageServiceTest {
         assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exception.getStatus());
         assertEquals("AI_UNAVAILABLE", exception.getCode());
         assertTrue(elapsedMillis < 2000, "Request should honor the configured one-second timeout");
+    }
+
+    @Test
+    void cachesSuccessfulResultByTrimmedCaseInsensitiveSubjectAndBody() throws Exception {
+        responseBody.set(providerEnvelope(validModelOutput()));
+
+        TriageResponse first = service.triage(new TriageRequest("  Payment Issue  ", "  A Customer BODY \n"));
+        TriageResponse cached = service.triage(new TriageRequest("payment issue", "a customer body"));
+
+        assertEquals(first, cached);
+        assertEquals(1, calls.get());
+        verify(articleRepository, times(1)).findAllByOrderByIdAsc();
+    }
+
+    @Test
+    void retriesRateLimitedRequestOnceAndHonorsRetryAfter() throws Exception {
+        responseQueue.add(new FakeResponse(429, "rate limited", "0"));
+        responseQueue.add(new FakeResponse(200, providerEnvelope(validModelOutput()), null));
+
+        TriageResponse result = service.triage(new TriageRequest("Tiêu đề", "Nội dung"));
+
+        assertEquals("BILLING", result.category());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void returns503WhenRateLimitRetryAlsoReceives429() {
+        responseQueue.add(new FakeResponse(429, "rate limited", "0"));
+        responseQueue.add(new FakeResponse(429, "still rate limited", "0"));
+
+        BusinessException exception = assertThrows(BusinessException.class,
+                () -> service.triage(new TriageRequest("Tiêu đề", "Nội dung")));
+
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, exception.getStatus());
+        assertEquals("AI_UNAVAILABLE", exception.getCode());
+        assertEquals(2, calls.get());
+    }
+
+    @Test
+    void retryAfterDelayIsCappedAtThreeSeconds() {
+        assertEquals(java.time.Duration.ofSeconds(3), AiTriageService.retryAfterDelay("30"));
+        assertEquals(java.time.Duration.ZERO, AiTriageService.retryAfterDelay("0"));
+        assertEquals(java.time.Duration.ofSeconds(1), AiTriageService.retryAfterDelay("invalid"));
     }
 
     private void handleRequest(HttpExchange exchange) throws IOException {
@@ -167,10 +215,16 @@ class AiTriageServiceTest {
                 return;
             }
         }
-        byte[] response = responseBody.get().getBytes(StandardCharsets.UTF_8);
+        FakeResponse fakeResponse = responseQueue.poll();
+        int status = fakeResponse == null ? responseStatus.get() : fakeResponse.status();
+        String content = fakeResponse == null ? responseBody.get() : fakeResponse.body();
+        byte[] response = content.getBytes(StandardCharsets.UTF_8);
         exchange.getResponseHeaders().set("Content-Type", "application/json");
+        if (fakeResponse != null && fakeResponse.retryAfter() != null) {
+            exchange.getResponseHeaders().set("Retry-After", fakeResponse.retryAfter());
+        }
         try {
-            exchange.sendResponseHeaders(responseStatus.get(), response.length);
+            exchange.sendResponseHeaders(status, response.length);
             exchange.getResponseBody().write(response);
             exchange.close();
         } catch (IOException ex) {
@@ -185,11 +239,22 @@ class AiTriageServiceTest {
                 "choices", List.of(Map.of("message", Map.of("content", content)))));
     }
 
+    private String validModelOutput() throws IOException {
+        return objectMapper.writeValueAsString(Map.of(
+                "category", "BILLING",
+                "priority", "HIGH",
+                "articleIds", List.of(3),
+                "replyDraft", "Please share your transaction ID."));
+    }
+
     private Article article(Long id, String title, String category) {
         Article article = new Article();
         ReflectionTestUtils.setField(article, "id", id);
         ReflectionTestUtils.setField(article, "title", title);
         ReflectionTestUtils.setField(article, "category", category);
         return article;
+    }
+
+    private record FakeResponse(int status, String body, String retryAfter) {
     }
 }
