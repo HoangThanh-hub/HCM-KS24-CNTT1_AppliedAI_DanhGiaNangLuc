@@ -50,6 +50,17 @@ class TicketServiceReportingTest {
     }
 
     @Test
+    void assignmentOnInProgressTicketChangesAssigneeWithoutChangingStatus() {
+        Ticket ticket = ticket(1L, "IN_PROGRESS", "HIGH", 1);
+        when(ticketRepository.findById(1L)).thenReturn(Optional.of(ticket));
+
+        TicketResponse response = ticketService.assign(1L, new AssignTicketRequest("CS6@HELPDESK.VN"));
+
+        assertEquals("IN_PROGRESS", response.status());
+        assertEquals("cs6@helpdesk.vn", response.assignee());
+    }
+
+    @Test
     void slaBreachesAreSortedByExcessThenIdAndExcludeNonBreaches() {
         Ticket high = ticket(5L, "OPEN", "HIGH", 30);
         Ticket urgent = ticket(2L, "IN_PROGRESS", "URGENT", 10);
